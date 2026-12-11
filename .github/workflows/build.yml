@@ -16,7 +16,6 @@ jobs:
     if: inputs.platform == 'linux-x64'
     runs-on: ubuntu-24.04
     container: quay.io/pypa/manylinux_2_28_x86_64:latest
-    cache-mode: ${{ inputs.cache_write && 'write' || 'read' }}
     timeout-minutes: 100
     defaults:
       run:
@@ -39,7 +38,7 @@ jobs:
           backend: github
           version: ${{ inputs.version }}
           working-directory: target/upstream/codex/codex-rs
-          save-on-workflow-dispatch: true
+          save-on-workflow-dispatch: ${{ inputs.cache_write }}
           incremental: false
           raise-dirty-page-limits: false
       - name: 构建、测试与打包

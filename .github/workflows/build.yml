@@ -16,12 +16,15 @@ jobs:
     runs-on: ubuntu-26.04
     container: quay.io/pypa/manylinux_2_28_x86_64:latest
     timeout-minutes: 100
+    outputs:
+      bundle: ${{ steps.handoff.outputs.artifact-id }}
     defaults:
       run:
         shell: bash
         working-directory: cm
     env:
       CM_PLAN: ${{ inputs.plan }}
+      CM_LINUX_PHASE: prepare
       CM_TEST_COLD: ${{ fromJSON(inputs.plan).reuse == 'cold' }}
       CARGO_BUILD_JOBS: "4"
       CM_CI_DOCKER_MEMORY: 16g
@@ -467,14 +470,6 @@ jobs:
         if: steps.compile.outcome == 'success' && contains(fromJSON(inputs.plan).stages, 'test')
         id: test
         run: cargo xtask ci linux-x64 --stage test --cache mbx
-      - name: 验证 Host 套件
-        if: steps.test.outcome == 'success' && contains(fromJSON(inputs.plan).stages, 'smoke')
-        id: smoke
-        run: cargo xtask ci linux-x64 --stage smoke --cache mbx
-      - name: 验证测试包
-        if: steps.smoke.outcome == 'success' && contains(fromJSON(inputs.plan).stages, 'package')
-        id: package
-        run: cargo xtask ci linux-x64 --stage package --cache mbx
       - name: 汇总测试证据
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         env:
@@ -488,8 +483,76 @@ jobs:
           CM_DEPS_MATCHED: ${{ steps.restore-deps.outputs.cache-matched-key }}
           CM_SCCACHE_MATCHED: ${{ steps.restore-sccache.outputs.cache-matched-key }}
         run: bash xtask/src/ci/setup.sh x86_64-unknown-linux-gnu cargo xtask ci linux-x64 --stage report --cache mbx
+      - name: 准备原生验收输入
+        id: prepare-native
+        if: steps.test.outcome == 'success' && contains(fromJSON(inputs.plan).stages, 'smoke')
+        run: python3 -I -B xtask/src/ci/linux/handoff.py prepare
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        id: handoff
+        if: steps.prepare-native.outcome == 'success'
+        with:
+          name: cm-native-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/ci-native/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.handoff.outcome != 'success' }}
+        with:
+          name: cm-test-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cm/target/cache-report.json
+          if-no-files-found: error
+          retention-days: 7
+
+  native-smoke:
+    needs: verify
+    if: needs.verify.result == 'success' && needs.verify.outputs.bundle != ''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: cm
+    env:
+      CM_PLAN: ${{ inputs.plan }}
+      CM_LINUX_PHASE: native
+      CARGO_BUILD_JOBS: "4"
+      CM_NATIVE_ARTIFACT: ${{ needs.verify.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: DS-Dev-Org/CM
+          ref: ${{ fromJSON(inputs.plan).source.sha }}
+          path: cm
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.bundle }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: cm/target
+      - name: 核对同一批次的程序和夹具
+        id: restore
+        env:
+          CM_EXPECTED_SHA: ${{ fromJSON(inputs.plan).source.sha }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$CM_EXPECTED_SHA" ]]
+          python3 -I -B xtask/src/ci/linux/handoff.py restore
+      - name: 在原生 Ubuntu 上验证 Host
+        id: smoke
+        run: cargo xtask ci linux-x64 --stage smoke --cache mbx
+      - name: 打包已验收的程序
+        id: package
+        if: steps.smoke.outcome == 'success' && contains(fromJSON(inputs.plan).stages, 'package')
+        run: cargo xtask ci linux-x64 --stage package --cache mbx
+      - name: 汇总原生验收结果
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        run: cargo xtask ci linux-x64 --stage report --cache mbx
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
         with:
           name: cm-test-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: cm/target/cache-report.json

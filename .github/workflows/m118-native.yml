@@ -1,0 +1,74 @@
+name: M1-18 Linux x64 mbx 四发行版实包验收
+on:
+  push:
+    branches: [validation/m1-18-linux-x64-release]
+    paths: [.github/workflows/m118-native.yml]
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+jobs:
+  native:
+    if: github.repository == 'DS-Dev-Org/CM-build-linux-x64-mbx'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: DS-Dev-Org/CM
+          ref: 7fbe4a07a6b42074bedb86bf4376ccff0f4b6fe7
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18309972684'
+          run-id: '52917289942'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: data/inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18310167226'
+          run-id: '52917289942'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: data/inputs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18308426514'
+          run-id: '52911207563'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: data/first
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18309426912'
+          run-id: '52915242260'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: data/cases
+      - name: 同包同 mod 逐端验证，控制系统补全交互回归
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+          cp data/first/translate.cmod data/cases/translate-0.1.1-linux-x64.cmod data/cases/fixtures.tar.gz data/inputs/
+          echo '{"origin":{"source":"5078e8a34603c1d8397b193c93e0d900f269d942","lane":"mbx","workflow":"37046cae8f6046f215c18871cea406e1a5bf8883","run":52911207563,"attempt":1,"host":"3375a6c468c070c66b76a8269e42f93cc437e0a3407d4d474c4f19445c24342c","dynamic":"1960a68328d13769a0fe377dffa4d63cfe20942f878532f3a0fd2c41f5802695","capabilities":"c5b47cfd4bd3ddcf5328a72dbbe741bbac0be759a26eb7b8f9606d458918386e"},"files":{"translate.cmod":"fa6a92f9cf3fb78161b8e7dbbd68a89b15cd68f75b2a4376238e46d582a7cdc7","translate-0.1.1-linux-x64.cmod":"4f1cce20b80100cff80ac3492aead44961a06cb5572f5c9f520f2215e51dca9c","fixtures.tar.gz":"eb31780d5172923b145b494e3160c427095c956578da3d615e8d0ee5728a3b36","release.json":"8e1d463eff63f1a7d4a9d2375ecf66bedaa2b5ba4caae196744ae80cb630ea83","cm-linux-x64.tar.gz":"3f21581df0a3de17ead6a49828177673a1bc95e41795942094a5d7698b20df1d"}}' > data/inputs/accept.json
+          mkdir -p guest/xtask/src guest/integration/codex
+          cp -r data/inputs guest/
+          cp -r xtask/src/ci guest/xtask/src/
+          cp -r integration/codex/tests guest/integration/codex/
+          chmod +x guest/xtask/src/ci/linux/in_distro.sh
+          echo 'exec python3 -I -B -u xtask/src/ci/linux/accept.py' > guest/run.sh
+          bash xtask/src/ci/linux/userspace.sh guest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: accept-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 6
+          path: |
+            target/distro

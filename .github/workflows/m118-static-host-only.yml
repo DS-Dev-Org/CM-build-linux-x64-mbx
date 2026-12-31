@@ -1,0 +1,191 @@
+name: M1-18 Linux x64 mbx 仅补验静态主程序
+on:
+  push:
+    branches: [validation/m1-18-six-platforms]
+    paths: [.github/workflows/m118-static-host-only.yml]
+permissions:
+  contents: read
+cache-mode: none
+env:
+  CM_SOURCE: 72970fecf6149dac83684771ff29f858d2ff1008
+  CM_MUSL_LANE: mbx
+  UPSTREAM: e238de1bcd1053af0d24da373a37391f5dd4df63
+jobs:
+  static:
+    if: github.repository == 'DS-Dev-Org/CM-build-linux-x64-mbx'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 300
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      CODEX_MUSL_RELEASE_LINK_FLAGS: "1"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      GIT_HTTP_LOW_SPEED_LIMIT: "1"
+      GIT_HTTP_LOW_SPEED_TIME: "120"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: openai/codex
+          ref: ${{ env.UPSTREAM }}
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: DS-Dev-Org/CM
+          ref: ${{ env.CM_SOURCE }}
+          path: cm
+          persist-credentials: false
+      - name: 核对固定上游并应用补丁
+        working-directory: cm
+        run: |
+          sh xtask/src/ci/jobs.sh -- rustup toolchain install 1.95.0 --profile minimal
+      - name: 物化 Host 并安装对应工具链
+        working-directory: cm
+        run: |
+          cargo xtask ci prepare linux-x64
+          cargo_home="$GITHUB_WORKSPACE/.cargo-home"
+          mkdir -p "$cargo_home/bin"
+          : > "$cargo_home/config.toml"
+          echo "CARGO_HOME=$cargo_home" >> "$GITHUB_ENV"
+          echo "$cargo_home/bin" >> "$GITHUB_PATH"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.14.0
+          use-cache: false
+      - name: 上游 musl 工具与静态 OpenSSL
+        run: |
+          bash .github/scripts/install-musl-build-tools.sh
+          sudo apt-get install -y --no-install-recommends strace bubblewrap
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-musl
+      - name: 核对并安装锁定版 mbx，禁用远端缓存
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/mbx-cli"
+          mkdir "$dir"
+          cd "$dir"
+          curl --retry 2 --fail --location --silent --show-error -o mbx.tar.gz 'https://github.com/jdx/mr-boxington/releases/download/v2.5.1/mbx-x86_64-unknown-linux-musl.tar.gz'
+          echo 'a150274516d2e5acc7ae4b5238c728ba669bc2cabe59bc55278cf2c06134ec22  mbx.tar.gz' | sha256sum -c -
+          tar -xzf mbx.tar.gz
+          exe=$(find . -type f -name mbx)
+          test -x "$exe"
+          mkdir bin-verified
+          cp "$exe" bin-verified/mbx
+          "$dir/bin-verified/mbx" --version | grep -F 2.5.1
+          echo "$dir/bin-verified" >> "$GITHUB_PATH"
+      - name: 确认真实 CLI 的工作进程特性和锁定的依赖方向
+        working-directory: cm
+        run: |
+          test "$(git rev-parse HEAD)" = "$CM_SOURCE"
+          mkdir -p target/musl-host
+          git rev-parse HEAD > target/musl-host/source
+          (cd target/upstream/codex/codex-rs && cargo tree --locked -p codex-cli --target "$TARGET" -e features -i cm-runtime --prefix none) > target/musl-host/features
+          for edge in 'cm-codex ' 'cm-cli feature "shared-host"' 'cm-runtime feature "shared-host"'; do
+            grep -F "$edge" target/musl-host/features
+          done
+          if grep -F 'feature "gnu-migration"' target/musl-host/features; then exit 1; fi
+      - name: 发行编译与 ELF、沙箱、许可核验
+        working-directory: cm
+        env:
+          AWS_LC_SYS_NO_JITTER_ENTROPY: "1"
+          AWS_LC_SYS_NO_JITTER_ENTROPY_x86_64_unknown_linux_musl: "1"
+        run: |
+          python3 -I -B -u - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import runpy
+          import shutil
+          import subprocess
+          import time
+
+          ci = Path("xtask/src/ci")
+          resources = runpy.run_path(str(ci / "resources.py"))
+          out = Path("target/musl-host")
+          out.mkdir(parents=True, exist_ok=True)
+          stats = resources["Sampler"]()
+          previous, deadline = None, 0
+          with (out / "samples.jsonl").open("x") as stream:
+              proc = subprocess.Popen(["bash", str(ci / "linux/musl_host.sh")], stdin=subprocess.DEVNULL)
+              while True:
+                  selected = resources["tree"](resources["process_table"](), proc.pid, os.getpid())
+                  row = resources["pressure"](selected)
+                  now = time.monotonic()
+                  disk = shutil.disk_usage(".")
+                  stats.observe(selected, now, disk.used)
+                  row["disk_free_bytes"] = disk.free
+                  mem = Path("/proc/meminfo").read_text()
+                  row["available_bytes"] = int(mem.split("MemAvailable:")[1].split()[0]) * 1024
+                  row["stage"] = next((s for p, s in (("verified.json", "sandbox"), ("cm", "audit"),
+                                      ("bwrap.sha256", "cm"), ("rustix-features", "bwrap"))
+                                      if (out / p).exists()), "inputs")
+                  key = row["stage"], row["events"]
+                  line = json.dumps(row, separators=(",", ":"))
+                  print(line, file=stream, flush=True)
+                  if key != previous or now >= deadline:
+                      print("CM_MUSL_RESOURCE", line)
+                      previous, deadline = key, now + 30
+                  try:
+                      code = proc.wait(timeout=2)
+                      break
+                  except subprocess.TimeoutExpired:
+                      pass
+          report = dict(stats.result(), exit_code=code, source=os.environ["CM_SOURCE"])
+          (out / "resources.json").write_text(json.dumps(report, indent=2))
+          print("CM_MUSL_EXIT", code)
+          raise SystemExit(code)
+          PY
+      - name: 保留阶段、链接参数与依赖证据
+        if: always()
+        working-directory: cm
+        run: |
+          python3 -I -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import runpy
+
+          out = Path("target/musl-host")
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          tc = runpy.run_path("xtask/src/ci/target_command.py")
+          evidence = {"source": os.environ["CM_SOURCE"], "target": os.environ["TARGET"]}
+          log = tmp / "build.log"
+          if log.exists():
+              with log.open(errors="replace") as fp:
+                  rows = [s for s in fp if "back::link" in s or "--crate-name cm " in s or "rustc-link-lib=static=" in s]
+              raw = "".join(rows)
+              evidence["ssl"] = sorted(set(re.findall(r"rustc-link-lib=static=(ssl|crypto)\b", raw)))
+              if any("--crate-name cm " in l and "Running " in l for l in rows):
+                  evidence["flags"] = tc["settings"](raw, evidence["target"], "cm")
+              evidence["link"] = [dict(icf="--icf=safe" in l, relr="pack-relative-relocs" in l,
+                                      lld="-fuse-ld=lld" in l, static="-static" in l)
+                                  for l in rows if "back::link" in l and re.search(r'/cm(?:-[0-9a-f]+)?"', l)]
+          for file in ("bwrap", "cm"):
+              if (out / file).exists():
+                  evidence[file] = dict(size=(out / file).stat().st_size, sha256=tc["sha"](out / file))
+          out.mkdir(parents=True, exist_ok=True)
+          (out / "phases.json").write_text(json.dumps(evidence, indent=2))
+          print(evidence)
+          PY
+      - name: 固定未剥离程序与沙箱
+        working-directory: cm
+        run: python3 -I -B xtask/src/ci/linux/stage_musl.py host
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: raw-host-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            cm/target/host.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: proof-host-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 6
+          path: |
+            cm/target/musl-host/
+            !cm/target/musl-host/cm
+            !cm/target/musl-host/bwrap

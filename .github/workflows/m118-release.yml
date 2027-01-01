@@ -1,0 +1,97 @@
+name: M1-18 Linux x64 mbx 实包装配和离线符号
+on:
+  push:
+    branches: [validation/m1-18-linux-x64-mbx-cold]
+    paths: [.github/workflows/m118-release.yml]
+permissions:
+  contents: read
+  actions: read
+cache-mode: none
+jobs:
+  assemble:
+    if: github.repository == 'DS-Dev-Org/CM-build-linux-x64-mbx'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    env:
+      CM_ORIGIN: '{"source":"72970fecf6149dac83684771ff29f858d2ff1008","lane":"mbx","origins":{"host":{"run":53097225501,"attempt":1,"workflow":"4c006ea5abc4cac49455bdf11783569772d95936"},"dynamic":{"run":52928846879,"attempt":1,"workflow":"924ed0c6de6eee46878ce7d6dcd9aaed6957de8c"}},"host":"5a864d139d1ee12aa1dac102a0b557934120d6598b1135b05a1788d371d1ffbd","dynamic":"f16c73fd17d2e67971795e61479e7459c9603866042f06192a47ef885c0227cb","capabilities":"c5b47cfd4bd3ddcf5328a72dbbe741bbac0be759a26eb7b8f9606d458918386e"}'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: DS-Dev-Org/CM
+          ref: 86926631b0d9f2e75d0c3633ac8996ae18c9e77b
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18387375346'
+          run-id: '53097225501'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming/proof-host
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18386433740'
+          run-id: '53097225501'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18314517637'
+          run-id: '52928846879'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming/proof-dynamic
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18315470534'
+          run-id: '52928846879'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: '18314214513'
+          run-id: '52929759936'
+          github-token: ${{ github.token }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: incoming/cases
+      - name: 取同版本上游真实配套工具和许可
+        working-directory: incoming
+        run: |
+          curl --retry 2 -fsSL 'https://github.com/openai/codex/releases/download/rust-v0.175.0/codex-package-x86_64-unknown-linux-musl.tar.gz' -o codex.tar.gz
+          echo 'b9ee41b79c26c8317001828fc6dd4ea30b38c8b191ec53ae8d56bf3148672281  codex.tar.gz' | sha256sum -c -
+          curl --retry 2 -fsSL 'https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz' -o ripgrep.tar.gz
+          echo '54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0  ripgrep.tar.gz' | sha256sum -c -
+      - name: 按编译来源核验，分离并匹配独立符号，解包检查
+        run: |
+          test "$(cat incoming/cases/source)" = "c14b6f671dd0b0535fc912496d34ab58e30da236"
+          python3 -I -B -u xtask/src/ci/linux/release.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-proof-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/release-check/release.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: runtime-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/release-check/cm-linux-x64.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: symbols-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/release-check/*-symbols.tar.gz

@@ -1,7 +1,7 @@
 name: M1-18 Linux x64 mbx 仅补验静态主程序
 on:
   push:
-    branches: [validation/m1-18-six-platforms]
+    branches: [validation/m1-18-linux-x64-mbx-cold]
     paths: [.github/workflows/m118-static-host-only.yml]
 permissions:
   contents: read
